@@ -244,10 +244,14 @@ impl OxideClient {
             return self.build_request_items(messages, previous_response_id);
         }
 
-        // Messages format: standard request with optional structured output
+        // Messages format: standard request with optional structured output.
+        // Hoist the system prompt to the front (consolidating any mid-conversation
+        // system messages) so providers that require a leading system message —
+        // and refuse otherwise — accept the request.
+        let messages = crate::types::system_first(messages);
         let mut input_items = Vec::new();
 
-        for msg in messages {
+        for msg in &messages {
             match msg.role {
                 Role::System => {
                     input_items.push(ResponseInputItem {

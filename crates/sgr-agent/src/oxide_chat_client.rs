@@ -6,7 +6,7 @@
 use crate::client::LlmClient;
 use crate::multimodal;
 use crate::tool::ToolDef;
-use crate::types::{LlmConfig, Message, Role, SgrError, ToolCall};
+use crate::types::{LlmConfig, Message, Role, SgrError, ToolCall, system_first};
 use openai_oxide::OpenAI;
 use openai_oxide::config::ClientConfig;
 use openai_oxide::types::chat::*;
@@ -153,7 +153,9 @@ impl OxideChatClient {
     }
 
     fn build_messages(&self, messages: &[Message]) -> Vec<ChatCompletionMessageParam> {
-        let result: Vec<ChatCompletionMessageParam> = messages
+        // Keep the system prompt first (and consolidated) for providers that
+        // reject non-leading or interleaved system messages.
+        let result: Vec<ChatCompletionMessageParam> = system_first(messages)
             .iter()
             .map(|m| match m.role {
                 Role::System => ChatCompletionMessageParam::System {
