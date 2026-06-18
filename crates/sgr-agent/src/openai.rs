@@ -270,7 +270,10 @@ impl OpenAIClient {
     }
 
     fn messages_to_openai(&self, messages: &[Message]) -> Vec<Value> {
-        messages
+        // Guarantee the system prompt leads the request — some providers refuse
+        // requests whose first message isn't system, or that interleave system
+        // messages (our trim summaries / loop hints) mid-conversation.
+        system_first(messages)
             .iter()
             .map(|msg| {
                 let role = match msg.role {

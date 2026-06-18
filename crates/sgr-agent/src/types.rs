@@ -135,6 +135,33 @@ impl Message {
     }
 }
 
+/// Reorder messages so every `System` message comes first, preserving the
+/// relative order within the system group and within the rest (stable partition).
+///
+/// Some providers — and the safety/refusal filters in front of them — reject a
+/// request whose first message is not the system prompt, or that interleaves
+/// system messages mid-conversation. Our own context machinery legitimately
+/// injects mid-conversation system messages (trim summaries, loop hints), so
+/// call this at every serialization sink that emits messages *inline*
+/// (chat-completions style) to guarantee the system prompt leads the request.
+///
+/// Sinks that lift the system prompt into a dedicated field (Gemini's
+/// `systemInstruction`, the genai facade's `system_text`) are already immune to
+/// ordering and don't need this.
+pub fn system_first(messages: &[Message]) -> Vec<Message> {
+    // Fast path: already canonical — a single leading system message (or none).
+    let leading_system = matches!(messages.first(), Some(m) if m.role == Role::System);
+    let extra_system = messages.iter().skip(1).any(|m| m.role == Role::System);
+    if !extra_system && (leading_system || messages.iter().all(|m| m.role != Role::System)) {
+        return messages.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(messages.len());
+    out.extend(messages.iter().filter(|m| m.role == Role::System).cloned());
+    out.extend(messages.iter().filter(|m| m.role != Role::System).cloned());
+    out
+}
+
 /// A tool call returned by the model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -803,5 +830,96 @@ mod tests {
         assert_eq!(make(90).reset_display(), "1m");
         assert_eq!(make(3661).reset_display(), "1h 1m");
         assert_eq!(make(90000).reset_display(), "1d 1h");
+    }
+
+    #[test]
+    fn system_first_hoists_mid_conversation_system() {
+        let msgs = vec![
+            Message::system("main prompt"),
+            Message::user("hi"),
+            Message::system("[trimmed summary]"),
+            Message::assistant("ok"),
+            Message::system("[loop hint]"),
+        ];
+        let out = system_first(&msgs);
+        let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::System,
+                Role::System,
+                Role::System,
+                Role::User,
+                Role::Assistant
+            ]
+        );
+        // Stable: relative order preserved within each group.
+        assert_eq!(out[0].content, "main prompt");
+        assert_eq!(out[1].content, "[trimmed summary]");
+        assert_eq!(out[2].content, "[loop hint]");
+        assert_eq!(out[3].content, "hi");
+        assert_eq!(out[4].content, "ok");
+    }
+
+    #[test]
+    fn system_first_noop_when_already_leading() {
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("hi"),
+            Message::assistant("ok"),
+        ];
+        let out = system_first(&msgs);
+        let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::System, Role::User, Role::Assistant]);
+    }
+
+    #[test]
+    fn system_first_moves_leading_non_system() {
+        let msgs = vec![Message::user("hi"), Message::system("sys")];
+        let out = system_first(&msgs);
+        assert_eq!(out[0].role, Role::System);
+        assert_eq!(out[1].role, Role::User);
+    }
+
+    #[test]
+    fn system_first_preserves_tool_call_pairs() {
+        // Non-system relative order (incl. Assistant→Tool pairing) must not shift.
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("go"),
+            Message::assistant_with_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({}),
+                }],
+            ),
+            Message::tool("c1", "result"),
+            Message::system("[hint]"),
+        ];
+        let out = system_first(&msgs);
+        let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::System,
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::Tool
+            ]
+        );
+        // Assistant (with tool_calls) still immediately precedes its Tool result.
+        assert!(!out[3].tool_calls.is_empty());
+        assert_eq!(out[4].tool_call_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn system_first_no_system_is_unchanged() {
+        let msgs = vec![Message::user("a"), Message::assistant("b")];
+        let out = system_first(&msgs);
+        let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::User, Role::Assistant]);
     }
 }
