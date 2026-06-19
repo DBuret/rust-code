@@ -135,29 +135,51 @@ impl Message {
     }
 }
 
-/// Reorder messages so every `System` message comes first, preserving the
-/// relative order within the system group and within the rest (stable partition).
+/// Collapse every `System` message into a single one at the front, preserving the
+/// relative order of the remaining messages.
 ///
 /// Some providers — and the safety/refusal filters in front of them — reject a
 /// request whose first message is not the system prompt, or that interleaves
-/// system messages mid-conversation. Our own context machinery legitimately
-/// injects mid-conversation system messages (trim summaries, loop hints), so
-/// call this at every serialization sink that emits messages *inline*
-/// (chat-completions style) to guarantee the system prompt leads the request.
+/// system messages mid-conversation. Strict chat templates (e.g. Qwen served via
+/// vLLM/litellm) go further: the `system` role is accepted *only* at index 0, so
+/// even a second, consecutive system message fails with
+/// "System message must be at the beginning." Merely hoisting the system messages
+/// to the front isn't enough — they must be **merged** into one leading message.
+///
+/// Our own context machinery legitimately injects mid-conversation system
+/// messages (trim summaries, loop hints), so call this at every serialization sink
+/// that emits messages *inline* (chat-completions style). System contents are
+/// concatenated with a blank-line separator, in their original order.
 ///
 /// Sinks that lift the system prompt into a dedicated field (Gemini's
-/// `systemInstruction`, the genai facade's `system_text`) are already immune to
-/// ordering and don't need this.
+/// `systemInstruction`, the genai facade's `system_text`, the Codex proxy's
+/// `instructions`) already do this and don't need it.
 pub fn system_first(messages: &[Message]) -> Vec<Message> {
-    // Fast path: already canonical — a single leading system message (or none).
-    let leading_system = matches!(messages.first(), Some(m) if m.role == Role::System);
-    let extra_system = messages.iter().skip(1).any(|m| m.role == Role::System);
-    if !extra_system && (leading_system || messages.iter().all(|m| m.role != Role::System)) {
+    let system_count = messages.iter().filter(|m| m.role == Role::System).count();
+
+    // Fast path: already canonical — no system message, or exactly one at the front.
+    if system_count == 0 {
+        return messages.to_vec();
+    }
+    if system_count == 1 && matches!(messages.first(), Some(m) if m.role == Role::System) {
         return messages.to_vec();
     }
 
-    let mut out = Vec::with_capacity(messages.len());
-    out.extend(messages.iter().filter(|m| m.role == Role::System).cloned());
+    // Merge all system messages into a single leading message.
+    let mut combined = String::new();
+    let mut images = Vec::new();
+    for m in messages.iter().filter(|m| m.role == Role::System) {
+        if !combined.is_empty() {
+            combined.push_str("\n\n");
+        }
+        combined.push_str(&m.content);
+        images.extend(m.images.iter().cloned());
+    }
+    let mut head = Message::system(combined);
+    head.images = images;
+
+    let mut out = Vec::with_capacity(messages.len() - system_count + 1);
+    out.push(head);
     out.extend(messages.iter().filter(|m| m.role != Role::System).cloned());
     out
 }
@@ -833,7 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn system_first_hoists_mid_conversation_system() {
+    fn system_first_merges_mid_conversation_system() {
         let msgs = vec![
             Message::system("main prompt"),
             Message::user("hi"),
@@ -843,22 +865,14 @@ mod tests {
         ];
         let out = system_first(&msgs);
         let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+        // A single merged system message, then the rest in original order.
+        assert_eq!(roles, vec![Role::System, Role::User, Role::Assistant]);
         assert_eq!(
-            roles,
-            vec![
-                Role::System,
-                Role::System,
-                Role::System,
-                Role::User,
-                Role::Assistant
-            ]
+            out[0].content,
+            "main prompt\n\n[trimmed summary]\n\n[loop hint]"
         );
-        // Stable: relative order preserved within each group.
-        assert_eq!(out[0].content, "main prompt");
-        assert_eq!(out[1].content, "[trimmed summary]");
-        assert_eq!(out[2].content, "[loop hint]");
-        assert_eq!(out[3].content, "hi");
-        assert_eq!(out[4].content, "ok");
+        assert_eq!(out[1].content, "hi");
+        assert_eq!(out[2].content, "ok");
     }
 
     #[test]
@@ -877,8 +891,25 @@ mod tests {
     fn system_first_moves_leading_non_system() {
         let msgs = vec![Message::user("hi"), Message::system("sys")];
         let out = system_first(&msgs);
+        assert_eq!(out.len(), 2);
         assert_eq!(out[0].role, Role::System);
+        assert_eq!(out[0].content, "sys");
         assert_eq!(out[1].role, Role::User);
+    }
+
+    #[test]
+    fn system_first_collapses_consecutive_leading_systems() {
+        // Strict templates (Qwen/vLLM) reject even a second consecutive system
+        // message — both must be merged into one.
+        let msgs = vec![
+            Message::system("a"),
+            Message::system("b"),
+            Message::user("hi"),
+        ];
+        let out = system_first(&msgs);
+        let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::System, Role::User]);
+        assert_eq!(out[0].content, "a\n\nb");
     }
 
     #[test]
@@ -900,19 +931,15 @@ mod tests {
         ];
         let out = system_first(&msgs);
         let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+        // Two system messages merged into one leading message; non-system order kept.
         assert_eq!(
             roles,
-            vec![
-                Role::System,
-                Role::System,
-                Role::User,
-                Role::Assistant,
-                Role::Tool
-            ]
+            vec![Role::System, Role::User, Role::Assistant, Role::Tool]
         );
+        assert_eq!(out[0].content, "sys\n\n[hint]");
         // Assistant (with tool_calls) still immediately precedes its Tool result.
-        assert!(!out[3].tool_calls.is_empty());
-        assert_eq!(out[4].tool_call_id.as_deref(), Some("c1"));
+        assert!(!out[2].tool_calls.is_empty());
+        assert_eq!(out[3].tool_call_id.as_deref(), Some("c1"));
     }
 
     #[test]
